@@ -1,5 +1,5 @@
 # ============================================================
-# ASX SYSTEM — screener.py  v18.5
+# ASX SYSTEM — screener.py  v18.12
 #
 # 流程一：EOD选股
 #   全市场K线 → T1-T4筛选 → Top3加权评分 → 新闻/公告时间线
@@ -167,6 +167,24 @@
 #      Top3选取/signals_history写入的任何现有行为，跟
 #      backtest_engine.py SignalGenerator.scan_day()的
 #      raw_top10截断逻辑保持完全一致（回测复现性要求不变）。
+#
+# v18.12改动（本轮，EOD推送精简 + Prompt文件上传Google Drive）：
+#  10) Telegram精简：Top3单只详情消息（含Gemini分析）、X/小红书prompt文件
+#      推送、"日报Prompt就绪"提示默认不再发送，由开关常量控制（见
+#      ENABLE_TG_TOP3_DETAIL / ENABLE_TG_PROMPT_FILES），旧代码全部保留，
+#      恢复只需把开关改回去。仍然推送：红灯警告、扫描摘要、选股完成、
+#      网站信号状态、SEO成败（含失败兜底prompt文件）、"文件已上传Drive"
+#      状态、全部完成。
+#  11) 日报Prompt文件改为上传Google Drive（个人Gmail，OAuth refresh token，
+#      requests直接调Drive REST，不新增依赖；一次性授权见gdrive_auth.py）。
+#      每天2个文件：日期[_RED]_股票代码_twitter/xiaohongshu.txt。
+#      未配置Drive凭据或上传失败时，退回旧行为（Telegram发文件）并告警。
+#  12) Gemini分析（run_screener_flow里的第1处调用，调用本身不变）的结果不再
+#      浪费：去掉【JSON_*】字段行后，作为"AI补充分析（未经核实）"并入prompt
+#      文件里的Top3数据包。SEO文章prompt不受影响（_build_report_stock_block
+#      新增参数默认None，只有日报prompt路径会传入）。
+#  13) run_report_flow()改为返回一句状态文字，供main()最终汇总消息使用。
+#      红灯逻辑、选股/打分、DB写入、SEO流程本身均未改动。
 # ============================================================
 
 import os, io, re, sys, time, logging, json, subprocess
@@ -229,6 +247,12 @@ TOP_N           = 3
 
 NET_RETRY_MAX  = 10
 NET_RETRY_WAIT = 2.0
+
+# v18.12新增：推送/上传开关。恢复v18.11的旧行为 =
+#   ENABLE_TG_TOP3_DETAIL=True、ENABLE_TG_PROMPT_FILES=True、ENABLE_DRIVE_UPLOAD=False
+ENABLE_TG_TOP3_DETAIL  = False  # Top3单只详情（含Gemini分析）是否发Telegram
+ENABLE_TG_PROMPT_FILES = False  # "日报Prompt就绪"提示 + X/小红书prompt文件是否固定发Telegram
+ENABLE_DRIVE_UPLOAD    = True   # 日报prompt文件是否上传Google Drive（失败自动退回Telegram）
 
 ASXBOX_REPO  = os.path.expanduser("~/asxbox")
 SIGNALS_DIR  = os.path.join(ASXBOX_REPO, "src", "data", "signals")
@@ -1878,6 +1902,236 @@ def send_document(filename: str, content: str, caption: str = "") -> None:
                 log.error(f"send_document失败，达到{NET_RETRY_MAX}次重试上限 [{filename}]: {e}")
 
 # ════════════════════════════════════════════════════════════
+# 5b. v18.12新增：Top3详情推送开关 + Google Drive上传
+# ════════════════════════════════════════════════════════════
+
+def _tg_top3_detail(text: str) -> None:
+    """Top3单只详情消息（含Gemini分析）。v18.12起默认不推送；
+    恢复：把ENABLE_TG_TOP3_DETAIL改回True。"""
+    if ENABLE_TG_TOP3_DETAIL:
+        send_telegram(text)
+    else:
+        log.info("Top3单只详情Telegram推送已禁用（ENABLE_TG_TOP3_DETAIL=False）")
+
+
+# Google Drive上传说明：
+#   - 个人Gmail账号：OAuth refresh token（由gdrive_auth.py一次性授权获得），
+#     scope=drive.file（只能访问本程序自己创建的文件/文件夹）。
+#   - 凭据从环境变量读取（~/.asx_env）：GDRIVE_CLIENT_ID / GDRIVE_CLIENT_SECRET /
+#     GDRIVE_REFRESH_TOKEN。每次调用时才读取（不在import时读取）。
+#   - 文件夹：首次自动创建名为GDRIVE_FOLDER_NAME的文件夹，ID缓存在
+#     GDRIVE_FOLDER_CACHE（仓库外）；之后可在Drive里随意移动该文件夹。
+#   - 同名文件（同一天重跑）覆盖更新，不产生重复文件。
+#   - 全部用requests直接调Drive REST API，不新增依赖。
+GDRIVE_TOKEN_URL    = "https://oauth2.googleapis.com/token"
+GDRIVE_FILES_URL    = "https://www.googleapis.com/drive/v3/files"
+GDRIVE_UPLOAD_URL   = "https://www.googleapis.com/upload/drive/v3/files"
+GDRIVE_FOLDER_NAME  = "ASX-Reports"
+GDRIVE_FOLDER_CACHE = os.path.expanduser("~/.asx_gdrive_folder")
+
+_gdrive_token_state = {"value": "", "exp": 0.0}
+
+
+class _GDriveError(Exception):
+    def __init__(self, message: str, status: int = 0, auth: bool = False):
+        super().__init__(message)
+        self.status = status
+        self.auth   = auth
+
+
+def _gdrive_cfg() -> tuple:
+    return (
+        os.environ.get("GDRIVE_CLIENT_ID", "").strip(),
+        os.environ.get("GDRIVE_CLIENT_SECRET", "").strip(),
+        os.environ.get("GDRIVE_REFRESH_TOKEN", "").strip(),
+    )
+
+
+def _gdrive_configured() -> bool:
+    return all(_gdrive_cfg())
+
+
+def _gdrive_call(method: str, url: str, label: str, **kwargs):
+    """带重试的Drive HTTP调用：网络异常/429/5xx/限速403重试，其余4xx直接抛错。"""
+    last = ""
+    for attempt in range(1, NET_RETRY_MAX + 1):
+        try:
+            r = requests.request(method, url, timeout=30, **kwargs)
+        except (requests.ConnectionError, requests.Timeout) as e:
+            last = f"网络异常: {e}"
+        else:
+            if r.status_code < 400:
+                return r
+            full = r.text or ""
+            body = full[:300]
+            if (r.status_code in (429, 500, 502, 503, 504)
+                    or (r.status_code == 403 and "ateLimitExceeded" in full)):
+                last = f"HTTP {r.status_code}: {body}"
+            else:
+                raise _GDriveError(f"{label} HTTP {r.status_code}: {body}",
+                                   status=r.status_code)
+        if attempt < NET_RETRY_MAX:
+            wait = NET_RETRY_WAIT * attempt
+            log.warning(f"{label} 第{attempt}次失败（{last}），{wait:.0f}s后重试...")
+            time.sleep(wait)
+    raise _GDriveError(f"{label} 达到{NET_RETRY_MAX}次重试上限: {last}")
+
+
+def _gdrive_get_token() -> str:
+    now = time.time()
+    if _gdrive_token_state["value"] and _gdrive_token_state["exp"] - 60 > now:
+        return _gdrive_token_state["value"]
+    cid, secret, refresh = _gdrive_cfg()
+    try:
+        r = _gdrive_call(
+            "POST", GDRIVE_TOKEN_URL, "Drive换取access_token",
+            data={"client_id": cid, "client_secret": secret,
+                  "refresh_token": refresh, "grant_type": "refresh_token"},
+        )
+    except _GDriveError as e:
+        if e.status in (400, 401):
+            e.auth = True
+        raise
+    data  = r.json()
+    token = data.get("access_token", "")
+    if not token:
+        raise _GDriveError("Drive换取access_token：响应里没有access_token", auth=True)
+    _gdrive_token_state["value"] = token
+    _gdrive_token_state["exp"]   = now + float(data.get("expires_in", 3600))
+    return token
+
+
+def _gdrive_folder_id(token: str, ignore_cache: bool = False) -> str:
+    """返回ASX-Reports文件夹ID：优先读缓存；否则查找本程序创建过的同名文件夹；都没有再创建。"""
+    if not ignore_cache:
+        try:
+            with open(GDRIVE_FOLDER_CACHE, "r", encoding="utf-8") as f:
+                cached = f.read().strip()
+            if cached:
+                return cached
+        except OSError:
+            pass
+    headers = {"Authorization": "Bearer " + token}
+    q = ("name='" + GDRIVE_FOLDER_NAME + "' and "
+         "mimeType='application/vnd.google-apps.folder' and trashed=false")
+    r = _gdrive_call("GET", GDRIVE_FILES_URL, "Drive查找文件夹", headers=headers,
+                     params={"q": q, "fields": "files(id,name)", "pageSize": 10})
+    found = r.json().get("files", [])
+    if found:
+        folder_id = found[0]["id"]
+        log.info(f"Drive: 复用已有文件夹 {GDRIVE_FOLDER_NAME}")
+    else:
+        r = _gdrive_call("POST", GDRIVE_FILES_URL, "Drive创建文件夹", headers=headers,
+                         params={"fields": "id"},
+                         json={"name": GDRIVE_FOLDER_NAME,
+                               "mimeType": "application/vnd.google-apps.folder"})
+        folder_id = r.json()["id"]
+        log.info(f"Drive: 已创建文件夹 {GDRIVE_FOLDER_NAME}")
+    try:
+        with open(GDRIVE_FOLDER_CACHE, "w", encoding="utf-8") as f:
+            f.write(folder_id)
+    except OSError as e:
+        log.warning(f"Drive: 文件夹ID缓存写入失败（不影响本次上传）: {e}")
+    return folder_id
+
+
+def _gdrive_put_file(token: str, folder_id: str, filename: str, content: str) -> str:
+    """同名文件存在则覆盖内容（updated），否则新建（created）。"""
+    headers   = {"Authorization": "Bearer " + token}
+    safe_name = filename.replace("\\", "\\\\").replace("'", "\\'")
+    q = "name='" + safe_name + "' and '" + folder_id + "' in parents and trashed=false"
+    r = _gdrive_call("GET", GDRIVE_FILES_URL, "Drive查重", headers=headers,
+                     params={"q": q, "fields": "files(id,name)", "pageSize": 10})
+    existing = r.json().get("files", [])
+    data     = content.encode("utf-8")
+    if existing:
+        file_id = existing[0]["id"]
+        _gdrive_call("PATCH", GDRIVE_UPLOAD_URL + "/" + file_id, "Drive覆盖更新",
+                     headers={**headers, "Content-Type": "text/plain; charset=UTF-8"},
+                     params={"uploadType": "media", "fields": "id"}, data=data)
+        return "updated"
+    boundary = "asx_boundary_8f3a1c"
+    meta     = json.dumps({"name": filename, "parents": [folder_id]}, ensure_ascii=False)
+    head = ("--{b}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n{m}\r\n"
+            "--{b}\r\nContent-Type: text/plain; charset=UTF-8\r\n\r\n").format(b=boundary, m=meta)
+    body = head.encode("utf-8") + data + ("\r\n--" + boundary + "--").encode("utf-8")
+    _gdrive_call("POST", GDRIVE_UPLOAD_URL, "Drive上传",
+                 headers={**headers, "Content-Type": "multipart/related; boundary=" + boundary},
+                 params={"uploadType": "multipart", "fields": "id,name"}, data=body)
+    return "created"
+
+
+def upload_to_drive(filename: str, content: str) -> tuple:
+    """上传文本文件到Drive的ASX-Reports文件夹。返回(是否成功, 说明)。
+    说明：成功时为created/updated；失败时为 not_configured / auth_failed:... / upload_failed:...
+    任何异常都在这里吞掉并返回(False, ...)，不会让整条EOD流水线崩溃。"""
+    if not _gdrive_configured():
+        return False, "not_configured"
+    try:
+        token     = _gdrive_get_token()
+        folder_id = _gdrive_folder_id(token)
+        try:
+            action = _gdrive_put_file(token, folder_id, filename, content)
+        except _GDriveError as e:
+            if e.status != 404:
+                raise
+            log.warning("Drive: 缓存的文件夹不可用（可能已被删除），忽略缓存重新查找/创建...")
+            folder_id = _gdrive_folder_id(token, ignore_cache=True)
+            action    = _gdrive_put_file(token, folder_id, filename, content)
+        log.info(f"Drive上传成功 [{action}]: {filename} ({len(content)} 字符)")
+        return True, action
+    except _GDriveError as e:
+        kind = "auth_failed" if e.auth else "upload_failed"
+        log.error(f"Drive上传失败 [{filename}] {kind}: {e}")
+        return False, f"{kind}: {e}"
+    except Exception as e:
+        log.error(f"Drive上传异常 [{filename}]: {type(e).__name__}: {e}")
+        return False, f"upload_failed: {type(e).__name__}: {e}"
+
+
+def _prompt_file_name(today: str, tickers: list, platform: str, is_red: bool) -> str:
+    """日报prompt文件名：日期[_RED]_股票代码_平台.txt（RED=红灯日，股票为涨幅榜）。"""
+    codes = "-".join(re.sub(r"[^A-Za-z0-9]", "", t.replace(".AX", "")) for t in tickers)
+    tag   = "RED_" if is_red else ""
+    return f"{today}_{tag}{codes or 'NOTICKER'}_{platform}.txt"
+
+
+def _strip_gemini_json_fields(text: str) -> str:
+    """去掉Gemini输出末尾给网站用的【JSON_*】字段行，只留5段分析正文。"""
+    kept = [ln for ln in text.splitlines() if "【JSON_" not in ln]
+    return "\n".join(kept).strip()
+
+
+def _tg_safe(text) -> str:
+    return str(text).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+
+
+def _build_drive_status(today: str, uploaded_names: list, failed_infos: list,
+                        is_red: bool) -> tuple:
+    """返回(状态文字, Telegram消息)。"""
+    total    = len(uploaded_names) + len(failed_infos)
+    red_line = "\n🔴 红灯日：股票为当日涨幅榜，无选股分析" if is_red else ""
+    if not failed_infos:
+        lines = "\n".join("• " + n for n in uploaded_names)
+        return (
+            f"已上传Drive（{len(uploaded_names)}个文件）",
+            f"📂 <b>日报Prompt已上传Drive</b> {today}\n"
+            f"文件夹：{GDRIVE_FOLDER_NAME}\n{lines}{red_line}",
+        )
+    reason = failed_infos[0]
+    hint   = ""
+    if reason.startswith("auth_failed"):
+        hint = "\n👉 Drive授权可能已失效，请在VM上重新运行 gdrive_auth.py"
+    elif reason.startswith("not_configured"):
+        hint = "\n👉 未配置Drive凭据（GDRIVE_CLIENT_ID/SECRET/REFRESH_TOKEN），见 gdrive_auth.py"
+    return (
+        f"Drive未完成（{len(uploaded_names)}/{total}已上传），其余已改用Telegram发送",
+        f"⚠️ <b>日报Prompt Drive上传未完成</b> {today}\n"
+        f"已上传 {len(uploaded_names)}/{total}，其余已改用Telegram发送文件。\n"
+        f"原因：{_tg_safe(reason)[:200]}{hint}{red_line}",
+    )
+
+# ════════════════════════════════════════════════════════════
 # 6. Prompt构建
 # ════════════════════════════════════════════════════════════
 
@@ -1963,7 +2217,8 @@ def _build_screener_prompt(signal: dict, timeline: str, tier_label: str) -> str:
 
 
 def _build_report_stock_block(ticker: str, tech: dict, fund: dict,
-                               timeline: str, pdf_texts: list, rank: int) -> str:
+                               timeline: str, pdf_texts: list, rank: int,
+                               gemini_analysis: Optional[str] = None) -> str:
     ma200_line = (f"MA200: {tech['ma200']}" if tech.get("ma200")
                  else "MA200: N/A (fewer than 200 trading days of price history)")
     pct_1y_line = f"Current close is at the {tech.get('price_pct_1y', 50)}th percentile of trailing 1-year daily closes"
@@ -2024,6 +2279,14 @@ def _build_report_stock_block(ticker: str, tech: dict, fund: dict,
     for i, txt in enumerate(pdf_texts[:PDF_MAX_PER_STOCK], 1):
         if len(txt) > 400:
             block += f"\n\n[Full text excerpt of price-sensitive announcement #{i}, for citation]\n{txt}"
+    # v18.12新增：Gemini分析（run_screener_flow第1处调用的结果）作为数据包补充。
+    # 只有日报prompt文件路径会传入；SEO文章prompt不传（默认None，行为不变）。
+    if gemini_analysis:
+        block += (
+            "\n\n[AI-GENERATED SUPPLEMENTARY ANALYSIS (written by Gemini from the data above; "
+            "unverified, secondary reference only; where it conflicts with the raw technical data "
+            "or the news timeline above, defer to those)]\n" + gemini_analysis
+        )
     return block
 
 
@@ -3215,6 +3478,8 @@ def run_screener_flow(all_data: dict, market_snap: dict) -> list:
 
         prompt   = _build_screener_prompt(s, timeline, s.get("tier_label", tier_label))
         analysis = ask_gemini(prompt, label=s["ticker"])
+        # v18.12：真实分析存起来并入日报prompt数据包（失败占位文字不存）
+        s["_gemini_analysis"] = _strip_gemini_json_fields(analysis) if analysis else ""
         if not analysis:
             analysis = "⚠️ Gemini分析暂时不可用"
 
@@ -3239,7 +3504,8 @@ def run_screener_flow(all_data: dict, market_snap: dict) -> list:
         ma200_str    = f" MA200:${s['ma200']}" if s.get("ma200") else ""
         vol_c_badge  = " 📈量能连续" if s.get("vol_consistency") else ""
         s_tier_label = s.get("tier_label", tier_label)
-        send_telegram(
+        # v18.12：此处原为send_telegram(...)，改走开关函数（ENABLE_TG_TOP3_DETAIL）
+        _tg_top3_detail(
             f"<b>#{idx} {s_tier_label} {s.get('company_name', s['ticker'])}</b> ({s['ticker']})\n"
             f"📅 {today} | {s.get('sector','未知')} | 市值:${s.get('market_cap_m',0)}M | "
             f"综合评分:{s['composite_score']} | 持续性:{s.get('persistence_score',0)}\n\n"
@@ -3391,7 +3657,7 @@ def run_seo_article_flow(signals: list, market_snap: dict) -> None:
 # ════════════════════════════════════════════════════════════
 
 def run_report_flow(all_data: dict, market_snap: dict,
-                    screener_signals: Optional[list] = None) -> None:
+                    screener_signals: Optional[list] = None) -> str:
     today     = date.today().isoformat()
     xjo_s     = market_snap.get("xjo_series")
     today_ann = fetch_today_announcements()
@@ -3408,9 +3674,10 @@ def run_report_flow(all_data: dict, market_snap: dict,
     if not target_tickers:
         log.error("日报：无目标股票")
         send_telegram("⚠️ 日报生成失败：无法确定目标股票，请查看 screener.log")
-        return
+        return "失败（无目标股票）"
 
     stock_blocks = []
+    included_tickers = []   # v18.12：实际进入数据包的股票，用于prompt文件名
     for rank, ticker in enumerate(target_tickers, 1):
         code = ticker.replace(".AX", "")
         df   = all_data.get(ticker)
@@ -3435,31 +3702,57 @@ def run_report_flow(all_data: dict, market_snap: dict,
         timeline  = build_timeline_text(code, ann_hist, news, today_ann)
         pdf_texts = [a["pdf_text"] for a in ann_hist if a.get("pdf_text")]
 
-        block = _build_report_stock_block(ticker, tech, fund, timeline, pdf_texts, rank)
+        block = _build_report_stock_block(ticker, tech, fund, timeline, pdf_texts, rank,
+                                          gemini_analysis=tech.get("_gemini_analysis", ""))
         stock_blocks.append(block)
+        included_tickers.append(ticker)
         time.sleep(1.0)
 
     if not stock_blocks:
         log.error("日报：所有股票数据包构建失败")
-        return
+        return "失败（数据包构建失败）"
 
     stocks_block = "\n".join(stock_blocks)
     tickers_str  = " / ".join(target_tickers)
-    send_telegram(
-        f"📂 <b>ASX日报Prompt就绪 {today}</b>\n\n"
-        f"股票：{tickers_str}\n"
-        f"以下2个文件已发送，复制文件内容给AI生成文章👇"
-    )
+    # v18.12：默认不再推送"就绪"提示（ENABLE_TG_PROMPT_FILES=False）；旧代码原样保留在开关内。
+    if ENABLE_TG_PROMPT_FILES:
+        send_telegram(
+            f"📂 <b>ASX日报Prompt就绪 {today}</b>\n\n"
+            f"股票：{tickers_str}\n"
+            f"以下2个文件已发送，复制文件内容给AI生成文章👇"
+        )
 
+    uploaded_names, failed_infos = [], []   # v18.12：Drive上传结果
     for platform in ["twitter", "xiaohongshu"]:
         log.info(f"发送 [{platform}] Prompt文件...")
         prompt_text = serialize_to_prompt(market_snap, stocks_block, platform)
-        filename    = f"prompt_{platform}_{today}.txt"
+        # v18.12之前：filename = f"prompt_{platform}_{today}.txt"
+        filename    = _prompt_file_name(today, included_tickers, platform,
+                                        market_snap.get("market_status") == "red")
         caption     = f"📋 {platform.upper()} Prompt — {today}"
-        send_document(filename, prompt_text, caption=caption)
+        # v18.12：优先上传Drive；只有开关ENABLE_TG_PROMPT_FILES打开、或Drive未成功时才发Telegram。
+        uploaded = False
+        if ENABLE_DRIVE_UPLOAD:
+            uploaded, drive_info = upload_to_drive(filename, prompt_text)
+            if uploaded:
+                uploaded_names.append(filename)
+            else:
+                failed_infos.append(drive_info)
+        if ENABLE_TG_PROMPT_FILES or not uploaded:
+            send_document(filename, prompt_text, caption=caption)
         time.sleep(1.5)
 
     log.info("=== 日报Prompt发送完成 ===")
+
+    # v18.12新增：Drive上传状态消息 + 返回状态文字（供main()最终汇总消息使用）
+    if not ENABLE_DRIVE_UPLOAD:
+        return "Telegram发送（Drive上传已关闭）"
+    report_status, drive_msg = _build_drive_status(
+        today, uploaded_names, failed_infos,
+        market_snap.get("market_status") == "red",
+    )
+    send_telegram(drive_msg)
+    return report_status
 
 # ════════════════════════════════════════════════════════════
 # 9. 主入口
@@ -3568,7 +3861,7 @@ def main() -> None:
         log.info("【Step 3.5】无screener信号，跳过SEO文章生成，网站保持昨日数据")
 
     log.info("【Step 4】日报Prompt生成流程...")
-    run_report_flow(all_data, market_snap,
+    report_status = run_report_flow(all_data, market_snap,
                     screener_signals=screener_signals if screener_signals else None)
 
     elapsed = round((time.time() - start) / 60, 1)
@@ -3580,7 +3873,7 @@ def main() -> None:
         f"📅 {date.today().isoformat()} | ⏱ 总耗时：{elapsed} 分钟\n"
         f"选股：{'跳过（大盘红灯）' if status == 'red' else f'Top{len(screener_signals)}已完成'}\n"
         f"SEO文章/信号JSON：{'已生成，见上方推送结果' if screener_signals else '跳过'}\n"
-        f"日报Prompt：Twitter / 小红书 已发送"
+        f"日报Prompt：{report_status}"
     )
 
 
